@@ -1727,6 +1727,22 @@ fn start_backend(
             "CLAUDE_LOCAL_GATEWAY_DEFAULT_WINDOW",
             upstream.default_window.unwrap_or_default().to_string(),
         );
+    // 多组上游同时启用时，把按模型路由的路由表交给本地服务；单组仍按原有环境变量跑。
+    if upstream.routes.len() > 1 {
+        let pool: Vec<Value> = upstream
+            .routes
+            .iter()
+            .map(|route| {
+                json!({
+                    "url": route.root,
+                    "key": route.token,
+                    "apiFormat": route.api_format,
+                    "models": route.models,
+                })
+            })
+            .collect();
+        command.env("CLAUDE_LOCAL_GATEWAY_POOL", serde_json::to_string(&pool)?);
+    }
     configure_backend_command(&mut command, root, config, instance, &launch.platform);
     command
         .stdin(Stdio::piped())

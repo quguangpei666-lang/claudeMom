@@ -419,6 +419,8 @@ pub fn run() {
             commands::claude_mom_save_profile,
             commands::claude_mom_delete_profile,
             commands::claude_mom_set_active,
+            commands::claude_mom_set_active_ids,
+            commands::claude_mom_toggle_active,
             commands::claude_mom_import,
             commands::claude_mom_fetch_models,
             commands::claude_mom_set_voice,

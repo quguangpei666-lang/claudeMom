@@ -1,4 +1,4 @@
-//! ClaudeMom 给 claude-local 的宿主实现：状态目录、设置文件、上游（选中的那组 Base URL + Key）、听写服务。
+//! ClaudeMom 给 claude-local 的宿主实现：状态目录、设置文件、上游（启用的那几组 Base URL + Key）、听写服务。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,19 +51,9 @@ impl ClaudeMomHost {
         claude_local::install_host(Arc::new(ClaudeMomHost));
     }
 
-    fn active_upstream(&self) -> Result<Upstream> {
+    fn pooled_upstream(&self) -> Result<Upstream> {
         let book = crate::upstreams::load_book(&crate::upstreams::default_book_path())?;
-        let profile = book
-            .active()
-            .context("还没有上游：先添加一组 Base URL 和 Key，或从 cc-switch / Magpie / Codex++ 导入")?;
-        let upstream = profile.to_upstream();
-        if upstream.root.is_empty() {
-            bail!("当前上游「{}」没有填 Base URL", profile.name);
-        }
-        if upstream.default_model.is_empty() {
-            bail!("当前上游「{}」还没选默认模型", profile.name);
-        }
-        Ok(upstream)
+        book.pooled_upstream()
     }
 }
 
@@ -99,11 +89,11 @@ impl Host for ClaudeMomHost {
     }
 
     fn preview_upstream(&self, _config: &ClaudeLocalSettings) -> Result<Upstream> {
-        self.active_upstream()
+        self.pooled_upstream()
     }
 
     fn prepare_upstream(&self, _config: &ClaudeLocalSettings) -> Result<Upstream> {
-        self.active_upstream()
+        self.pooled_upstream()
     }
 
     fn prepared_upstream_fingerprint(&self, _: &ClaudeLocalSettings, upstream: &Upstream) -> Value {

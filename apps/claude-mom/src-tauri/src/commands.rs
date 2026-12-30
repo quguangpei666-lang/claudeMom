@@ -33,11 +33,14 @@ static BOOK_LOCK: Mutex<()> = Mutex::new(());
 pub struct BookPayload {
     profiles: Vec<UpstreamProfile>,
     active_id: Option<String>,
+    active_ids: Vec<String>,
 }
 
 impl From<UpstreamBook> for BookPayload {
     fn from(book: UpstreamBook) -> Self {
-        Self { profiles: book.profiles, active_id: book.active_id }
+        let active_ids = book.enabled_ids();
+        let active_id = active_ids.first().cloned();
+        Self { profiles: book.profiles, active_id, active_ids }
     }
 }
 
@@ -74,13 +77,16 @@ pub fn claude_mom_load() -> CommandResult<BookPayload> {
     }
 }
 
-/// 新增（id 为空）或更新一组；`activate` 为真时同时设为当前。
+/// 新增（id 为空）或更新一组；`activate` 为真时置顶启用（保留其他已启用的上游）。
 #[tauri::command]
 pub fn claude_mom_save_profile(profile: UpstreamProfile, activate: Option<bool>) -> CommandResult<BookPayload> {
     let result = mutate(|book| {
         let id = book.upsert(profile);
         if activate.unwrap_or(false) {
-            book.active_id = Some(id.clone());
+            let mut ids = book.enabled_ids();
+            ids.retain(|known| known != &id);
+            ids.insert(0, id.clone());
+            book.set_enabled_ids(ids);
         }
         Ok(book.profiles.iter().find(|item| item.id == id).map(|item| item.name.clone()).unwrap_or_default())
     });
@@ -97,6 +103,7 @@ pub fn claude_mom_delete_profile(id: String) -> CommandResult<BookPayload> {
     respond(result, |name| format!("已删除「{name}」。"), "删除上游失败")
 }
 
+/// 只启用这一组（兼容旧的单选入口）。
 #[tauri::command]
 pub fn claude_mom_set_active(id: String) -> CommandResult<BookPayload> {
     let result = mutate(|book| {
@@ -106,10 +113,40 @@ pub fn claude_mom_set_active(id: String) -> CommandResult<BookPayload> {
             .find(|item| item.id == id)
             .map(|item| item.name.clone())
             .ok_or_else(|| anyhow::anyhow!("这组上游已经不在了"))?;
-        book.active_id = Some(id.clone());
+        book.set_enabled_ids(vec![id]);
         Ok(name)
     });
-    respond(result, |name| format!("已切换到「{name}」，重新启动 Claude 后生效。"), "切换上游失败")
+    respond(result, |name| format!("已切换到「{name}」（仅启用这一组），重新启动 Claude 后生效。"), "切换上游失败")
+}
+
+/// 同时启用多组上游，按模型分发请求；第一组提供默认模型。
+#[tauri::command]
+pub fn claude_mom_set_active_ids(ids: Vec<String>) -> CommandResult<BookPayload> {
+    let result = mutate(|book| {
+        book.set_enabled_ids(ids.clone());
+        Ok(book.enabled_ids().len())
+    });
+    respond(result, |count| format!("已启用 {count} 组上游，重新启动 Claude 后生效。"), "更新启用上游失败")
+}
+
+/// 勾选 / 取消勾选一组上游，保留其他已启用的组。
+#[tauri::command]
+pub fn claude_mom_toggle_active(id: String) -> CommandResult<BookPayload> {
+    let result = mutate(|book| {
+        let name = book
+            .profiles
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.clone())
+            .ok_or_else(|| anyhow::anyhow!("这组上游已经不在了"))?;
+        let enabled = book.toggle(&id);
+        Ok((name, enabled))
+    });
+    respond(
+        result,
+        |(name, enabled)| format!("{}「{name}」，重新启动 Claude 后生效。", if enabled { "已启用" } else { "已停用" }),
+        "切换上游失败",
+    )
 }
 
 /// 从其他工具导入：`ccswitch` / `magpie` / `codexpp`。网关类来源（Magpie、Codex++）没有模型时顺手拉一次。

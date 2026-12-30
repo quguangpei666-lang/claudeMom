@@ -99,6 +99,33 @@ export function runtimeConfig(env = process.env) {
     const value = Number(raw);
     return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_MODEL_WINDOW;
   })();
+  // 多组上游同时启用时的按模型路由表：[{ url, key, apiFormat, models }]。
+  // 没有这个变量时沿用原来的单上游配置，保证旧宿主与单测行为不变。
+  const pool = (() => {
+    const raw = env.CLAUDE_LOCAL_GATEWAY_POOL;
+    if (!raw) return [];
+    let entries;
+    try { entries = JSON.parse(raw); } catch { throw new Error("Invalid Claude local gateway pool"); }
+    if (!Array.isArray(entries) || entries.length > 32) throw new Error("Invalid Claude local gateway pool");
+    return entries.map((entry) => {
+      if (!isRecord(entry)) throw new Error("Invalid Claude local gateway pool");
+      let entryUrl;
+      try { entryUrl = new URL(String(entry.url || "")); } catch { throw new Error("Invalid Claude local gateway pool"); }
+      if (!["http:", "https:"].includes(entryUrl.protocol) || entryUrl.username || entryUrl.password || entryUrl.search || entryUrl.hash) {
+        throw new Error("Invalid Claude local gateway pool");
+      }
+      const entryKey = entry.key;
+      const entryFormat = entry.apiFormat || "anthropic";
+      const entryModels = entry.models;
+      if (!isText(entryKey, 8192) || /[\r\n]/.test(entryKey) ||
+        !["anthropic", "openai_responses"].includes(entryFormat) ||
+        !Array.isArray(entryModels) || entryModels.length > 4096 ||
+        entryModels.some((id) => !isText(id, 512) || !id || /[\r\n]/.test(id))) {
+        throw new Error("Invalid Claude local gateway pool");
+      }
+      return { gateway: entryUrl, key: entryKey, apiFormat: entryFormat, models: [...new Set(entryModels)] };
+    });
+  })();
   // 完整功能模式的「PoC 数据路径」：CLAUDE_LOCAL_RECORDED_DIR 指向本机一份
   // 录制数据（.cache/ 静态资产 + mock/bootstrap.json + mock/api/* + i18n/），
   // 命中时数据面按非托管 PoC 回放；目录缺失/不完整则保持合成数据。
@@ -118,6 +145,7 @@ export function runtimeConfig(env = process.env) {
     modelWindows,
     modelNames,
     defaultWindow,
+    pool,
     recordedDir,
     localization: flag("LOCALIZATION"),
     // 页面扩展（见 extensions.mjs）：先内置后用户的扩展目录，和记录启用了哪些的状态文件。
@@ -240,6 +268,18 @@ export function gatewayModel(config, requested) {
   if (/^(?:claude-)?haiku(?:-|$)/i.test(requested)) return config.smallModel;
   if (config.managed || /^(?:claude-|sonnet|opus|haiku)/i.test(requested)) return config.model;
   return requested;
+}
+
+/**
+ * 多组上游同时启用时，按请求模型挑出实际要发的上游（地址、Key、协议）。
+ * `config.models` 是合并后的模型池；模型未命中任何一组时回退到主上游 `config`。
+ * 没有路由表时直接返回 `config`，与单上游行为完全一致。
+ */
+export function gatewayRoute(config, requested) {
+  const pool = config?.pool;
+  if (!pool || !pool.length) return config;
+  const model = gatewayModel(config, requested);
+  return pool.find((route) => route.models.includes(model)) || config;
 }
 
 const GATEWAY_RAW_LIMIT = 1 << 20;
@@ -405,12 +445,12 @@ function stripBillingSystem(value, key) {
   else delete value.system;
 }
 
-export function gatewayBody(config, raw) {
+export function gatewayBody(config, raw, route = config) {
   const value = JSON.parse(raw.toString("utf8"));
   if (!isRecord(value)) throw new Error("Invalid model request");
   delete value.diagnostics;
   if (isRecord(value.metadata)) delete value.metadata.diagnostics;
-  stripBillingSystem(value, config?.key);
+  stripBillingSystem(value, route?.key ?? config?.key);
   value.model = gatewayModel(config, value.model);
   return Buffer.from(JSON.stringify(value));
 }

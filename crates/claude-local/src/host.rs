@@ -13,6 +13,34 @@ use serde_json::Value;
 
 use crate::settings::ClaudeLocalSettings;
 
+/// 多组上游同时启用时的一组路由：请求里的模型命中 `models` 就发到 `root` + `token`，
+/// 按 `api_format` 决定是否走本机 OpenAI Responses 转换。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpstreamRoute {
+    pub root: String,
+    pub token: String,
+    pub api_format: String,
+    pub models: Vec<String>,
+}
+
+impl UpstreamRoute {
+    pub fn from_upstream(upstream: &Upstream) -> Self {
+        let mut models = upstream.models.clone();
+        for id in [&upstream.default_model, &upstream.small_model] {
+            let id = id.trim();
+            if !id.is_empty() && !models.iter().any(|known| known == id) {
+                models.push(id.to_string());
+            }
+        }
+        Self {
+            root: upstream.root.clone(),
+            token: upstream.token.clone(),
+            api_format: upstream.api_format.clone(),
+            models,
+        }
+    }
+}
+
 /// 交给本地兼容服务和内置 Claude Code 的上游。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Upstream {
@@ -36,6 +64,8 @@ pub struct Upstream {
     pub default_window: Option<u64>,
     /// 启动 Claude 时额外带上的环境变量（例如 Codex++ 的 `CLAUDE_CODE_MODEL_CAPABILITIES`）。
     pub extra_env: Vec<(String, String)>,
+    /// 多上游按模型路由时的路由表；为空时按单上游（root / token / api_format）处理。
+    pub routes: Vec<UpstreamRoute>,
 }
 
 impl Upstream {
@@ -116,6 +146,18 @@ pub trait Host: Send + Sync {
 }
 
 pub(crate) fn upstream_fingerprint_value(upstream: &Upstream) -> Value {
+    let routes: Vec<Value> = upstream
+        .routes
+        .iter()
+        .map(|route| {
+            serde_json::json!({
+                "root": route.root,
+                "apiFormat": route.api_format,
+                "token": sha_hex(&route.token),
+                "models": route.models,
+            })
+        })
+        .collect();
     serde_json::json!({
         "root": upstream.root,
         "apiFormat": upstream.api_format,
@@ -126,6 +168,7 @@ pub(crate) fn upstream_fingerprint_value(upstream: &Upstream) -> Value {
         "modelNames": upstream.model_names,
         "windows": upstream.model_windows,
         "window": upstream.default_window,
+        "routes": routes,
     })
 }
 

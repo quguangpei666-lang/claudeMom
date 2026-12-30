@@ -804,15 +804,36 @@ test("invalid CONNECT ports fail only that request and leave the managed proxy r
   }
 });
 
-test("managed CONNECT inner gateway routes require the local gateway token", async () => {
+test("managed gateway auth allows Claude Desktop first-party requests and blocks cross-site / direct tokenless calls", async () => {
   const instance = await start();
   try {
+    // 桌面主进程（net.fetch）与同源页面不带上游网关 Key，必须能走本地引导 / OAuth 接口（#80）。
     for (const pathname of ["/v1/models", "/api/bootstrap", "/edge-api/bootstrap", "/api/account_profile", "/api/projects"]) {
-      const unauthorized = await request(instance, pathname, { host: "claude.ai", auth: false });
-      assert.equal(unauthorized.status, 403, pathname);
+      const desktop = await request(instance, pathname, { host: "claude.ai", auth: false });
+      assert.equal(desktop.status, 200, pathname);
     }
+    const sameOrigin = await request(instance, "/api/bootstrap", {
+      host: "claude.ai", auth: false,
+      extraHeaders: { origin: "https://claude.ai", "sec-fetch-site": "same-origin" },
+    });
+    assert.equal(sameOrigin.status, 200);
     const authorized = await request(instance, "/v1/models", { host: "claude.ai" });
     assert.equal(authorized.status, 200);
+    // 内置浏览器打开的第三方页面不能借本机代理调本地接口。
+    for (const extraHeaders of [
+      { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "cross-site" },
+    ]) {
+      const crossSite = await request(instance, "/api/bootstrap", { host: "claude.ai", auth: false, extraHeaders });
+      assert.equal(crossSite.status, 403);
+    }
+    // 直连本机端口的 CLI / 远端桥接仍然必须持本地网关令牌。
+    for (const pathname of ["/v1/models", "/api/bootstrap"]) {
+      const unauthorized = await request(instance, pathname, { auth: false });
+      assert.equal(unauthorized.status, 403, pathname);
+      const authorizedDirect = await request(instance, pathname);
+      assert.equal(authorizedDirect.status, 200, pathname);
+    }
   } finally {
     await stop(instance);
   }

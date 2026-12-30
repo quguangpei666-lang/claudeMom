@@ -8,7 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { localRequestUrl, runtimeConfig } from "./runtime.mjs";
+import { gatewayRoute, localRequestUrl, runtimeConfig } from "./runtime.mjs";
 
 test("invalid request addresses stay inside the HTTP validation boundary", () => {
   assert.equal(localRequestUrl("/", "invalid host"), null);
@@ -46,6 +46,126 @@ test("an isolated gateway serves all routes without a managed state file", (t) =
 
 test("an isolated Responses gateway includes the WebP converter", (t) =>
   exerciseGateway(t, "openai_responses", "/v1", true));
+
+test("multiple upstreams route /v1/messages by model with their own keys and protocols", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-local-pool-"));
+  const hits = { a: [], b: [], c: [] };
+  const servers = {};
+  for (const name of ["a", "b", "c"]) {
+    const server = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      hits[name].push({ path: req.url, key: req.headers["x-api-key"] || req.headers.authorization, model: body.model });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (name === "c") {
+        res.end(JSON.stringify({
+          id: "resp_c", status: "completed", model: body.model,
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "c" }] }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }));
+      } else {
+        res.end(JSON.stringify({
+          type: "message", id: "msg", role: "assistant", model: body.model,
+          content: [{ type: "text", text: name }], stop_reason: "end_turn",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }));
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    servers[name] = server;
+  }
+  const endpointOf = (name) => `http://127.0.0.1:${servers[name].address().port}`;
+  const pool = [
+    { url: endpointOf("a"), key: "key-a", apiFormat: "anthropic", models: ["model-a", "shared"] },
+    { url: endpointOf("b"), key: "key-b", apiFormat: "anthropic", models: ["model-b", "shared"] },
+    { url: endpointOf("c") + "/v1", key: "key-c", apiFormat: "openai_responses", models: ["model-c"] },
+  ];
+  const baseEnv = {
+    CLAUDE_LOCAL_MANAGED: "1",
+    CLAUDE_LOCAL_GATEWAY_URL: pool[0].url,
+    CLAUDE_LOCAL_GATEWAY_KEY: "key-a",
+    CLAUDE_LOCAL_GATEWAY_MODEL: "model-a",
+    CLAUDE_LOCAL_GATEWAY_MODELS: JSON.stringify(["model-a", "shared", "model-b", "model-c"]),
+    CLAUDE_LOCAL_GATEWAY_POOL: JSON.stringify(pool),
+  };
+  const config = runtimeConfig(baseEnv);
+  assert.equal(config.pool.length, 3);
+  assert.equal(gatewayRoute(config, "model-a").key, "key-a");
+  assert.equal(gatewayRoute(config, "model-b").key, "key-b");
+  assert.equal(gatewayRoute(config, "model-c").apiFormat, "openai_responses");
+  assert.equal(gatewayRoute(config, "shared").key, "key-a", "冲突模型由先启用的上游承接");
+  assert.equal(gatewayRoute(config, undefined).key, "key-a");
+  assert.equal(gatewayRoute({ ...config, pool: [] }, "model-b").key, "key-a");
+  assert.throws(() => runtimeConfig({ ...baseEnv, CLAUDE_LOCAL_GATEWAY_POOL: "not json" }), /Invalid Claude local gateway pool/);
+
+  const ready = path.join(root, "ready.json");
+  const child = spawn(process.execPath, [
+    fileURLToPath(new URL("./proxy.mjs", import.meta.url)), "--port", "0", "--ca", path.join(root, "nonexistent-ca"),
+  ], {
+    cwd: root,
+    env: {
+      HOME: root, USERPROFILE: root, APPDATA: root,
+      CLAUDE_LOCAL_GATEWAY_ONLY: "1",
+      CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN: "client-token",
+      CLAUDE_LOCAL_READY_FILE: ready,
+      ...baseEnv,
+    },
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  const done = once(child, "exit");
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.stdin.end();
+      child.kill();
+    }
+    await Promise.race([done, delay(2000, undefined, { ref: false })]);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    for (const server of Object.values(servers)) {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    for (let retry = 0; retry < 20; retry++) {
+      try { await fs.rm(root, { recursive: true, force: true }); return; }
+      catch (error) {
+        if (!["EBUSY", "EPERM"].includes(error.code)) throw error;
+        await delay(50);
+      }
+    }
+  });
+  let receipt;
+  for (let retry = 0; retry < 300 && !receipt && child.exitCode === null; retry++) {
+    receipt = await fs.readFile(ready, "utf8").then(JSON.parse, () => null);
+    if (!receipt) await delay(15);
+  }
+  assert.ok(receipt, stderr);
+
+  const endpoint = `http://127.0.0.1:${receipt.port}`;
+  const auth = { authorization: "Bearer client-token", "content-type": "application/json" };
+  const models = await (await fetch(endpoint + "/v1/models", { headers: auth })).json();
+  for (const id of ["model-a", "model-b", "model-c"]) {
+    assert.ok(models.data.some((model) => model.id === id), id);
+  }
+  for (const [model, expected] of [["model-a", "a"], ["model-b", "b"], ["model-c", "c"]]) {
+    const res = await fetch(endpoint + "/v1/messages", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200, `${model}: ${text}`);
+    assert.equal(JSON.parse(text).content[0].text, expected);
+  }
+  assert.equal(hits.a.length, 1);
+  assert.equal(hits.a[0].key, "key-a");
+  assert.equal(hits.b.length, 1);
+  assert.equal(hits.b[0].key, "key-b");
+  assert.equal(hits.c.length, 1);
+  assert.equal(hits.c[0].path, "/v1/responses");
+  assert.equal(hits.c[0].key, "Bearer key-c");
+});
 
 async function startGatewayFixture(t, format, prefix, isolated) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-local-gateway-"));

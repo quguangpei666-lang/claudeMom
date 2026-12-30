@@ -6,14 +6,14 @@
 //!   token 用 `magpie-claude-desktop`（Magpie 只校验非本机请求，后缀用来归属用量）；
 //! - **Codex++**：把 Codex++ 的本机网关当上游，用它签给 Claude Desktop / Claude Code 的 token。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use claude_local::Upstream;
+use claude_local::{Upstream, UpstreamRoute};
 
 pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_CC_SWITCH: &str = "ccswitch";
@@ -109,22 +109,130 @@ impl UpstreamProfile {
             model_windows,
             default_window: window,
             extra_env: Vec::new(),
+            routes: Vec::new(),
         }
     }
 }
 
-/// 全部上游与当前选中的那组。
+/// 全部上游与同时启用的那几组。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UpstreamBook {
     pub profiles: Vec<UpstreamProfile>,
+    /// 兼容旧版单选配置；多组时也作为主上游（提供默认模型与快速模型）。
     pub active_id: Option<String>,
+    /// 同时启用的上游 id（按启用顺序）。旧配置没有这个字段时由 active_id 迁移；
+    /// 空数组表示用户明确停用了全部上游。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_ids: Option<Vec<String>>,
 }
 
 impl UpstreamBook {
+    /// 当前启用的上游 id，按启用顺序去重、去掉已删除的条目。
+    pub fn enabled_ids(&self) -> Vec<String> {
+        let ids = self
+            .active_ids
+            .clone()
+            .unwrap_or_else(|| self.active_id.iter().cloned().collect());
+        let mut out = Vec::new();
+        for id in ids {
+            if !out.contains(&id) && self.profiles.iter().any(|profile| profile.id == id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// 主上游（第一组启用的上游）；兼容旧版 `active()` 语义。
     pub fn active(&self) -> Option<&UpstreamProfile> {
-        let id = self.active_id.as_deref()?;
+        let id = self.enabled_ids().into_iter().next()?;
         self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    /// 设置同时启用的上游；第一组成为主上游。
+    pub fn set_enabled_ids(&mut self, ids: Vec<String>) {
+        let mut cleaned = Vec::new();
+        for id in ids {
+            if !cleaned.contains(&id) && self.profiles.iter().any(|profile| profile.id == id) {
+                cleaned.push(id);
+            }
+        }
+        self.active_ids = Some(cleaned.clone());
+        self.active_id = cleaned.into_iter().next();
+    }
+
+    /// 切换一组的启用状态，返回切换后是否启用。
+    pub fn toggle(&mut self, id: &str) -> bool {
+        let mut ids = self.enabled_ids();
+        if let Some(index) = ids.iter().position(|known| known == id) {
+            ids.remove(index);
+            self.set_enabled_ids(ids);
+            false
+        } else if self.profiles.iter().any(|profile| profile.id == id) {
+            ids.push(id.to_string());
+            self.set_enabled_ids(ids);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把启用的几组上游合并成一个带路由表的上游池，按模型分发到各自的 Base URL / Key。
+    /// 同一模型 ID 被多组声明时，按启用顺序由靠前的一组承接。
+    pub fn pooled_upstream(&self) -> Result<Upstream> {
+        let enabled = self.enabled_ids();
+        let mut upstreams = Vec::new();
+        for id in &enabled {
+            let profile = self
+                .profiles
+                .iter()
+                .find(|profile| &profile.id == id)
+                .context("启用的上游已经不在列表里")?;
+            let upstream = profile.to_upstream();
+            if upstream.root.is_empty() {
+                bail!("上游「{}」没有填 Base URL", profile.name);
+            }
+            if upstream.default_model.is_empty() {
+                bail!("上游「{}」还没选默认模型", profile.name);
+            }
+            upstreams.push(upstream);
+        }
+        let Some(first) = upstreams.first().cloned() else {
+            bail!("还没有启用的上游：先添加一组 Base URL 和 Key，或从 cc-switch / Magpie / Codex++ 导入并勾选启用");
+        };
+        let mut merged = first;
+        let mut models = Vec::new();
+        let mut claimed = BTreeSet::new();
+        let mut routes = Vec::new();
+        for upstream in &upstreams {
+            let mut route_models = Vec::new();
+            let candidates = std::iter::once(&upstream.default_model)
+                .chain(upstream.models.iter())
+                .chain(std::iter::once(&upstream.small_model));
+            for raw in candidates {
+                let model = raw.trim();
+                if model.is_empty() || !claimed.insert(model.to_string()) {
+                    continue;
+                }
+                route_models.push(model.to_string());
+                models.push(model.to_string());
+                if let Some(info) = upstream.model_names.get(model) {
+                    merged.model_names.entry(model.to_string()).or_insert_with(|| info.clone());
+                }
+                if let Some(window) = upstream.model_windows.get(model) {
+                    merged.model_windows.entry(model.to_string()).or_insert(*window);
+                }
+            }
+            routes.push(UpstreamRoute {
+                root: upstream.root.clone(),
+                token: upstream.token.clone(),
+                api_format: upstream.api_format.clone(),
+                models: route_models,
+            });
+        }
+        merged.models = models;
+        merged.routes = routes;
+        Ok(merged)
     }
 
     /// 新增或更新一组：没有 id 的算新增；第一组自动选中。返回它的 id。
@@ -145,8 +253,8 @@ impl UpstreamBook {
             Some(known) => *known = profile,
             None => self.profiles.push(profile),
         }
-        if self.active().is_none() {
-            self.active_id = Some(id.clone());
+        if self.active().is_none() && self.active_ids.is_none() && self.active_id.is_none() {
+            self.set_enabled_ids(vec![id.clone()]);
         }
         id
     }
@@ -193,8 +301,13 @@ impl UpstreamBook {
 
     pub fn remove(&mut self, id: &str) {
         self.profiles.retain(|profile| profile.id != id);
-        if self.active().is_none() {
-            self.active_id = self.profiles.first().map(|profile| profile.id.clone());
+        let ids = self.enabled_ids();
+        self.active_ids = Some(ids.clone());
+        self.active_id = ids.first().cloned();
+        if self.active_id.is_none()
+            && let Some(first) = self.profiles.first()
+        {
+            self.set_enabled_ids(vec![first.id.clone()]);
         }
     }
 }
@@ -801,6 +914,75 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn multiple_active_ids_migrate_from_legacy_single_selection_and_toggle() {
+        let mut book = UpstreamBook::default();
+        let a = book.upsert(UpstreamProfile {
+            name: "A".into(), base_url: "https://a.example".into(), model: "a-1".into(),
+            models: vec!["a-1".into(), "a-2".into()], ..UpstreamProfile::default()
+        });
+        let b = book.upsert(UpstreamProfile {
+            name: "B".into(), base_url: "https://b.example".into(), model: "b-1".into(),
+            models: vec!["b-1".into()], ..UpstreamProfile::default()
+        });
+        assert_eq!(book.enabled_ids(), vec![a.clone()]);
+        // 旧版配置只有 activeId：读取时迁移成 enabled_ids。
+        let legacy: UpstreamBook = serde_json::from_value(json!({
+            "profiles": book.profiles, "activeId": b,
+        })).unwrap();
+        assert_eq!(legacy.active_id.as_deref(), Some(b.as_str()));
+        assert_eq!(legacy.active_ids, None);
+        assert_eq!(legacy.enabled_ids(), vec![b.clone()]);
+        assert_eq!(legacy.active().unwrap().name, "B");
+
+        book.set_enabled_ids(vec![b.clone(), a.clone(), "missing".into(), b.clone()]);
+        assert_eq!(book.enabled_ids(), vec![b.clone(), a.clone()]);
+        assert_eq!(book.active_id.as_deref(), Some(b.as_str()));
+        assert_eq!(book.toggle(&a), false);
+        assert_eq!(book.enabled_ids(), vec![b.clone()]);
+        assert_eq!(book.toggle(&a), true);
+        assert_eq!(book.enabled_ids(), vec![b.clone(), a.clone()]);
+        book.remove(&a);
+        assert_eq!(book.enabled_ids(), vec![b]);
+    }
+
+    #[test]
+    fn pooled_upstream_merges_models_routes_and_resolves_conflicts_by_order() {
+        let mut book = UpstreamBook::default();
+        let a = book.upsert(UpstreamProfile {
+            name: "A".into(), base_url: "https://a.example".into(), api_key: "key-a".into(),
+            model: "a-1".into(), small_model: "a-fast".into(),
+            models: vec!["a-1".into(), "a-2".into(), "shared".into()],
+            model_names: [("a-1".into(), "A One".into())].into_iter().collect(),
+            ..UpstreamProfile::default()
+        });
+        let b = book.upsert(UpstreamProfile {
+            name: "B".into(), base_url: "https://b.example".into(), api_key: "key-b".into(),
+            api_format: ApiFormat::OpenaiResponses, model: "b-1".into(),
+            models: vec!["b-1".into(), "shared".into()],
+            ..UpstreamProfile::default()
+        });
+        book.set_enabled_ids(vec![a.clone(), b.clone()]);
+        let pool = book.pooled_upstream().unwrap();
+        assert_eq!(pool.root, "https://a.example");
+        assert_eq!(pool.token, "key-a");
+        assert_eq!(pool.default_model, "a-1");
+        assert_eq!(pool.small_model, "a-fast");
+        assert_eq!(pool.models, vec!["a-1", "a-2", "shared", "a-fast", "b-1"]);
+        assert_eq!(pool.model_names["a-1"]["name"], json!("A One"));
+        assert_eq!(pool.routes.len(), 2);
+        assert_eq!(pool.routes[0].root, "https://a.example");
+        assert_eq!(pool.routes[0].token, "key-a");
+        assert_eq!(pool.routes[0].models, vec!["a-1", "a-2", "shared", "a-fast"]);
+        assert_eq!(pool.routes[1].root, "https://b.example");
+        assert_eq!(pool.routes[1].token, "key-b");
+        assert_eq!(pool.routes[1].api_format, "openai_responses");
+        assert_eq!(pool.routes[1].models, vec!["b-1"]);
+        // 停用全部启用项时会明确报错，不会偷偷回退到某一组。
+        book.set_enabled_ids(vec![]);
+        assert!(book.pooled_upstream().is_err());
     }
 
     #[test]

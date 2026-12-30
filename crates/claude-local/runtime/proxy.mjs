@@ -25,7 +25,7 @@ import crypto from "node:crypto";
 import { Duplex } from "node:stream";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { createGatewayStreamParser, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, localSessionKey, localRequestUrl, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayRoute, gatewayTarget, isPrivateFile, localSessionKey, localRequestUrl, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
 import { responsesRequest } from "./gateway.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -896,7 +896,7 @@ const conversationService = gatewayOnly ? null : createConversationService({
   listConvs: () => [...CONV_STATE.values()],
   log,
   onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
-  request: (target, options, callback) => gatewayRequest(target, options, callback),
+  request: (target, options, callback, config) => gatewayRequest(target, options, callback, config),
   projectContext: (conv) => projectApi.context(conv.project_uuid),
   hasProject: (uuid) => projectApi.has(uuid),
   artifacts: artifactService,
@@ -1564,13 +1564,14 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
   const input = extractTitleInput(rawText);
   const fallback = fallbackSessionTitle(input, emptyFallback);
   if (!input) return callback(fallback);
+  const model = gatewayModel(runtime, runtime.smallModel || requestedModel || runtime.model);
+  const route = gatewayRoute(runtime, model);
   let target;
   try {
-    target = gatewayTarget(runtime, "/v1/messages");
+    target = gatewayTarget(route, "/v1/messages");
   } catch {
     return callback(fallback);
   }
-  const model = gatewayModel(runtime, runtime.smallModel || requestedModel || runtime.model);
   const payload = JSON.stringify({
     model,
     max_tokens: 128,
@@ -1596,8 +1597,8 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
       headers: {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(payload),
-        "x-api-key": runtime.key,
-        authorization: `Bearer ${runtime.key}`,
+        "x-api-key": route.key,
+        authorization: `Bearer ${route.key}`,
         "anthropic-version": "2023-06-01",
         ...opencodeSessionHeaders(target, () => sessionId),
       },
@@ -1620,6 +1621,7 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
         }
       });
     },
+    route,
   );
   greq.on("timeout", () => { greq.destroy(); finish(fallback); });
   greq.on("error", () => finish(fallback));
@@ -2339,6 +2341,7 @@ async function mockApi(req, res, url) {
       const prepared = attachmentApi.prepare(req, url, current, body, human, prompt);
       const conv = convUuid ? ensureConv(convUuid) : null;
       const model = gatewayModel(runtime, body.model || conv?.model || process.env.GATEWAY_MODEL);
+      const route = gatewayRoute(runtime, model);
       if (conv && conv.model !== model) {
         conv.model = model;
         stateStore.changed();
@@ -2391,7 +2394,7 @@ async function mockApi(req, res, url) {
         stream: true,
         messages: prepared.messages,
       }, projectApi.context(conv?.project_uuid)));
-      const target = gatewayTarget(runtime, "/v1/messages");
+      const target = gatewayTarget(route, "/v1/messages");
       const greq = gatewayRequest(
         target,
         {
@@ -2401,8 +2404,8 @@ async function mockApi(req, res, url) {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-api-key": runtime.key,
-            authorization: `Bearer ${runtime.key}`,
+            "x-api-key": route.key,
+            authorization: `Bearer ${route.key}`,
             "anthropic-version": "2023-06-01",
             accept: "text/event-stream",
             ...opencodeSessionHeaders(target, () => convUuid),
@@ -2441,6 +2444,7 @@ async function mockApi(req, res, url) {
           gres.on("end", () => parser.end());
           gres.on("error", (e) => fail(e.message));
         },
+        route,
       );
       greq.setTimeout(300_000, () => greq.destroy(new Error("上游超时：5 分钟没有响应")));
       greq.on("error", (e) => fail(e.message));
@@ -2689,6 +2693,7 @@ function serveDocShell(req, res, url) {
 
 function forwardGateway(req, res, requestPath, raw) {
   let body = raw;
+  let route = runtime;
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
     const cliSid = requestSessionId(req.headers, raw);
@@ -2709,17 +2714,21 @@ function forwardGateway(req, res, requestPath, raw) {
         }
       } catch {}
     }
-    try { body = gatewayBody(overrideModel ? { ...runtime, model: overrideModel } : runtime, nextRaw); }
+    const bodyConfig = overrideModel ? { ...runtime, model: overrideModel } : runtime;
+    let modelHint;
+    try { modelHint = JSON.parse(nextRaw.toString("utf8"))?.model; } catch {}
+    route = gatewayRoute(bodyConfig, modelHint);
+    try { body = gatewayBody(bodyConfig, nextRaw, route); }
     catch { return json(res, { error: "Invalid model request" }, 400); }
   }
-  const target = gatewayTarget(runtime, requestPath);
+  const target = gatewayTarget(route, requestPath);
   const headers = {
     ...opencodeSessionHeaders(target, () => requestSessionId(req.headers, body)),
     ...req.headers, host: target.host, "content-length": body.length,
-    "x-api-key": runtime.key, authorization: `Bearer ${runtime.key}`,
+    "x-api-key": route.key, authorization: `Bearer ${route.key}`,
   };
   for (const key of ["proxy-connection", "accept-encoding", "connection", "cookie", "transfer-encoding"]) delete headers[key];
-  const beta = gatewayBetaHeader(headers["anthropic-beta"], runtime.key);
+  const beta = gatewayBetaHeader(headers["anthropic-beta"], route.key);
   if (beta) headers["anthropic-beta"] = beta;
   else delete headers["anthropic-beta"];
   const up = gatewayRequest(target, {
@@ -2729,7 +2738,7 @@ function forwardGateway(req, res, requestPath, raw) {
     res.writeHead(response.statusCode, response.headers);
     response.on("error", () => res.destroy());
     response.pipe(res);
-  });
+  }, route);
   up.on("timeout", () => up.destroy(new Error("gateway timeout")));
   up.on("error", () => {
     if (res.headersSent) return res.destroy();
@@ -2873,9 +2882,9 @@ const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive:
  * 发往模型网关（用户配置的上游）的请求。配置了出站代理、上游又在公网上时经代理走：
  * 只开系统代理（没开 TUN）时直连会被上游按地区拒绝。其余情况和以前一样直连。
  */
-function gatewayRequest(target, options, callback) {
-  if (runtime.apiFormat === "openai_responses" && options.method === "POST" && /\/v1\/messages$/.test(target.pathname)) {
-    return responsesRequest(runtime, options, callback, rawGatewayRequest);
+function gatewayRequest(target, options, callback, config = runtime) {
+  if (config.apiFormat === "openai_responses" && options.method === "POST" && /\/v1\/messages$/.test(target.pathname)) {
+    return responsesRequest(config, options, callback, rawGatewayRequest);
   }
   return rawGatewayRequest(target, options, callback);
 }
@@ -3579,13 +3588,17 @@ function handle(req, res, hostHeader) {
   } catch {
     return json(res, { error: "Invalid request URL" }, 400);
   }
-  if (runtime.managed && isManagedLocalPath(url.pathname) && !hasManagedToken(req)) {
+  const hostName = url.hostname.toLowerCase();
+  // Claude Desktop 的主进程（net.fetch）和页面同源请求不带上游网关 Key，靠本地会话 Cookie / OAuth 换票认证。
+  // 网关令牌用于 CLI / 远端桥接等直接调用；浏览器一侧按 Origin / Sec-Fetch-Site 挡住跨站页面，
+  // 免得把 0.1.23 的令牌闸错加到桌面端自己的 /api/*、/v1/oauth/* 上（#80）。
+  if (runtime.managed && isManagedLocalPath(url.pathname) &&
+      !hasManagedToken(req) && !isFirstPartyClaudeRequest(req, hostName)) {
     return json(res, { error: "Local gateway authorization required" }, 403);
   }
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
-  const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
 
   if (MODE !== "passthrough" && (isMainClaudeHost || /(^|\.)anthropic\.com$/.test(hostName)) &&
@@ -4332,6 +4345,14 @@ function hasManagedToken(req) {
   const actual = Buffer.from(supplied);
   const expected = Buffer.from(runtime.clientToken);
   return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
+}
+
+function isFirstPartyClaudeRequest(req, hostName) {
+  if (!/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/i.test(hostName || "")) return false;
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (origin && !/^https:\/\/(?:www\.)?claude\.(?:ai|com)\/?$/i.test(origin)) return false;
+  const site = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
+  return !site || site === "same-origin" || site === "none";
 }
 
 function hasManagedProxyToken(req) {

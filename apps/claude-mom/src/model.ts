@@ -30,7 +30,20 @@ export type UpstreamProfile = {
   sourceId: string;
 };
 
-export type UpstreamBook = { profiles: UpstreamProfile[]; activeId: string | null };
+export type UpstreamBook = { profiles: UpstreamProfile[]; activeId: string | null; activeIds?: string[] };
+
+/** 同时启用的上游 id，按启用顺序去重；旧配置没有 activeIds 时由 activeId 迁移。 */
+export function enabledIds(book: UpstreamBook): string[] {
+  const raw = book.activeIds ?? (book.activeId ? [book.activeId] : []);
+  const known = new Set(book.profiles.map((profile) => profile.id));
+  return [...new Set(raw)].filter((id) => known.has(id));
+}
+
+/** 同时启用的上游，按启用顺序；第一组提供默认模型。 */
+export function enabledProfiles(book: UpstreamBook): UpstreamProfile[] {
+  const byId = new Map(book.profiles.map((profile) => [profile.id, profile]));
+  return enabledIds(book).map((id) => byId.get(id)!).filter(Boolean);
+}
 
 export type UpstreamModel = { id: string; displayName: string | null; contextWindow: number | null };
 
@@ -484,11 +497,12 @@ export function needsDictationDownload(status: ClaudeStatus | null): boolean {
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
-export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | null): Array<{ id: "upstream" | "node" | "trust"; text: string }> {
+export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | UpstreamProfile[] | null): Array<{ id: "upstream" | "node" | "trust"; text: string }> {
   // 没认出 Claude 时其它缺项照样列出：顶栏只说「需要先安装」，Node 这类缺项不能被它盖住（#46）。
   if (!status) return [];
   const steps: Array<{ id: "upstream" | "node" | "trust"; text: string }> = [];
-  if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "先添加一组上游并选好默认模型" });
+  const enabled = Array.isArray(active) ? active : active ? [active] : [];
+  if (!enabled.length || enabled.some(profileProblem)) steps.push({ id: "upstream", text: "先添加并勾选至少一组上游、选好默认模型" });
   if (!status.nodeAvailable) steps.push({ id: "node", text: "需要 Node.js（支持 fetch 与 WebSocket 的版本）" });
   // 第三方模式下 Claude 不经代理，不需要信任本地证书。
   if ((status.capabilities?.supportsOneP ?? true) && !status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });

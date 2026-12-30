@@ -37,7 +37,7 @@ pub use backend::{release_proxy_on_exit, shutdown};
 #[cfg(target_os = "linux")]
 pub use capabilities::normalize_linux_settings;
 pub use capabilities::ClaudeLocalCapabilities;
-pub use host::{Host, Upstream, install_host};
+pub use host::{Host, Upstream, UpstreamRoute, install_host};
 pub use settings::ClaudeLocalSettings;
 
 /// Windows 上启动子进程不弹控制台窗口。

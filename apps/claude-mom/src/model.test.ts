@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   canRepairDictation, claudeState, compareVersions, configInputText, configValues, countUnlockedCapabilities,
-  desktopLaunchReady, emptyProfile, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
+  desktopLaunchReady, emptyProfile, enabledIds, enabledProfiles, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
   LINUX_MODE_LABEL, localizedText, needsDictationDownload, normalizeModels, parseConfigInput, platformForStatus,
   profileProblem, SECRET_MASK, settingsVisibility, setupSteps, showStatusWarning, showVoiceSettings,
   sideModeLabel, supportsOneP, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo,
+  type UpstreamBook,
 } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
@@ -46,6 +47,24 @@ test("状态文案：已连接、运行中、外部打开、未启动", () => {
   assert.equal(claudeState(status(), null).text, "未启动");
   assert.equal(claudeState(status(), "launch").text, "正在启动…");
   assert.equal(claudeState(status({ supported: false }), null).text, "没有找到 Claude Desktop");
+});
+
+test("多组上游同时启用：按启用顺序读取、旧配置迁移，启动清单检查全部启用项", () => {
+  const a = { ...emptyProfile(), id: "a", baseUrl: "https://a.example", model: "a-1" };
+  const b = { ...emptyProfile(), id: "b", baseUrl: "https://b.example", model: "b-1" };
+  const legacy: UpstreamBook = { profiles: [a, b], activeId: "b" };
+  assert.deepEqual(enabledIds(legacy), ["b"]);
+  assert.deepEqual(enabledProfiles(legacy).map((item) => item.id), ["b"]);
+  const multi: UpstreamBook = { profiles: [a, b], activeId: "a", activeIds: ["b", "a", "missing", "b"] };
+  assert.deepEqual(enabledIds(multi), ["b", "a"]);
+  assert.deepEqual(enabledProfiles(multi).map((item) => item.id), ["b", "a"]);
+  assert.deepEqual(setupSteps(status(), enabledProfiles(multi)), []);
+  const broken = { ...b, baseUrl: "" };
+  assert.deepEqual(
+    setupSteps(status(), enabledProfiles({ profiles: [a, broken], activeId: "a", activeIds: ["a", "b"] })).map((step) => step.id),
+    ["upstream"],
+  );
+  assert.deepEqual(setupSteps(status(), []).map((step) => step.id), ["upstream"]);
 });
 
 test("启动前清单按顺序列出缺的步骤", () => {

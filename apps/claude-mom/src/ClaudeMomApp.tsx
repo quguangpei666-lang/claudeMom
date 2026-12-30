@@ -50,6 +50,8 @@ import {
   countUnlockedCapabilities,
   desktopLaunchReady,
   emptyProfile,
+  enabledIds,
+  enabledProfiles,
   extensionRuntimeNote,
   extensionsPage,
   formatWindow,
@@ -90,7 +92,7 @@ type ClaudeAction = "launch" | "stop" | "trust" | "untrust" | "trust_machine" | 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 export function ClaudeMomApp() {
-  const [book, setBook] = useState<UpstreamBook>({ profiles: [], activeId: null });
+  const [book, setBook] = useState<UpstreamBook>({ profiles: [], activeId: null, activeIds: [] });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<UpstreamProfile | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
@@ -154,9 +156,11 @@ export function ClaudeMomApp() {
   };
 
   const acceptBook = useCallback((result: CommandResult<UpstreamBook>, keepSelection?: string | null) => {
-    const next = {
-      profiles: (result.profiles ?? []).map((profile) => ({ ...profile, apiFormat: profile.apiFormat ?? ("anthropic" as const) })),
+    const profiles = (result.profiles ?? []).map((profile) => ({ ...profile, apiFormat: profile.apiFormat ?? ("anthropic" as const) }));
+    const next: UpstreamBook = {
+      profiles,
       activeId: result.activeId ?? null,
+      activeIds: result.activeIds ?? (result.activeId ? [result.activeId] : []),
     };
     setBook(next);
     const wanted = keepSelection ?? null;
@@ -279,7 +283,9 @@ export function ClaudeMomApp() {
       return result;
     });
 
-  const active = book.profiles.find((profile) => profile.id === book.activeId) ?? null;
+  const checkedIds = enabledIds(book);
+  const enabled = enabledProfiles(book);
+  const active = enabled[0] ?? null;
   const dirty = useMemo(() => {
     if (!draft) return false;
     const saved = book.profiles.find((profile) => profile.id === draft.id);
@@ -339,9 +345,9 @@ export function ClaudeMomApp() {
   const nativeTitlebar = platform === "linux";
   const dragRegion = nativeTitlebar ? undefined : true;
   const state = claudeState(status, busy === "launch" || busy === "stop" ? busy : null);
-  const steps = setupSteps(status, active);
+  const steps = setupSteps(status, enabled);
   const showWarning = Boolean(status && showStatusWarning(status, steps));
-  const canLaunch = Boolean(desktopLaunchReady(status) && active && !profileProblem(active));
+  const canLaunch = Boolean(desktopLaunchReady(status) && enabled.length && !enabled.some(profileProblem));
   const showStop = Boolean(status?.running || status?.localProcess || status?.pendingProfileRestore) && !status?.capabilities?.profileBlocked;
   const unlockedCount = countUnlockedCapabilities(status?.config, fullMode);
 
@@ -349,42 +355,58 @@ export function ClaudeMomApp() {
     <div className="cm-sublist">
       <div className="cm-sublist-head">
         <span>上游列表</span>
-        <span className="cm-field-hint">双击切换</span>
+        <span className="cm-field-hint">勾选可同时启用</span>
       </div>
       <nav aria-label="上游" className="cm-list">
-        {book.profiles.map((profile) => (
-          <button
-            aria-current={profile.id === selectedId ? "true" : undefined}
-            className="cm-item"
-            key={profile.id}
-            onClick={() => select(profile.id)}
-            onDoubleClick={() => void bookCall("activate", "claude_mom_set_active", { id: profile.id }, profile.id)}
-            title="双击设为当前使用"
-            type="button"
-          >
-            <span className="cm-item-top">
-              <span className="cm-radio" data-on={profile.id === book.activeId || undefined} />
-              <span className="cm-item-name">{profile.name || hostOf(profile.baseUrl)}</span>
-            </span>
-            <span className="cm-item-bottom">
-              <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : hostOf(profile.baseUrl)}</span>
-              {profile.apiFormat === "openai_responses" ? (
-                <span className="cm-tag">Responses</span>
-              ) : profile.source !== "manual" ? (
-                <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span>
-              ) : null}
-            </span>
-          </button>
-        ))}
+        {book.profiles.map((profile) => {
+          const isChecked = checkedIds.includes(profile.id);
+          return (
+            <div
+              aria-current={profile.id === selectedId ? "true" : undefined}
+              className="cm-item"
+              key={profile.id}
+            >
+              <input
+                aria-label={`启用 ${profile.name || hostOf(profile.baseUrl)}`}
+                checked={isChecked}
+                className="cm-item-check"
+                onChange={() => void bookCall("toggle", "claude_mom_toggle_active", { id: profile.id }, profile.id)}
+                title={isChecked ? "停用这组上游" : "启用这组上游（可多选）"}
+                type="checkbox"
+              />
+              <button
+                className="cm-item-main"
+                onClick={() => select(profile.id)}
+                onDoubleClick={() => void bookCall("toggle", "claude_mom_toggle_active", { id: profile.id }, profile.id)}
+                title="双击启用 / 停用"
+                type="button"
+              >
+                <span className="cm-item-top">
+                  <span className="cm-item-name">{profile.name || hostOf(profile.baseUrl)}</span>
+                </span>
+                <span className="cm-item-bottom">
+                  <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : hostOf(profile.baseUrl)}</span>
+                  {profile.apiFormat === "openai_responses" ? (
+                    <span className="cm-tag">Responses</span>
+                  ) : profile.source !== "manual" ? (
+                    <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span>
+                  ) : null}
+                </span>
+              </button>
+            </div>
+          );
+        })}
         {draft && !draft.id ? (
           <div aria-current="true" className="cm-item">
-            <span className="cm-item-top">
-              <span className="cm-radio" />
-              <span className="cm-item-name">新上游</span>
-            </span>
-            <span className="cm-item-bottom">
-              <span className="cm-item-sub">未保存</span>
-            </span>
+            <input className="cm-item-check" disabled type="checkbox" />
+            <div className="cm-item-main">
+              <span className="cm-item-top">
+                <span className="cm-item-name">新上游</span>
+              </span>
+              <span className="cm-item-bottom">
+                <span className="cm-item-sub">未保存</span>
+              </span>
+            </div>
           </div>
         ) : null}
         {!book.profiles.length && !draft ? (
@@ -465,6 +487,7 @@ export function ClaudeMomApp() {
             ) : active ? (
               <>
                 <strong>{active.name || hostOf(active.baseUrl)}</strong>
+                {enabled.length > 1 ? <span className="cm-tag">等 {enabled.length} 组</span> : null}
                 <span className="cm-toolbar-meta-sep">·</span>
                 <span className="cm-toolbar-meta-model" title={active.model ? modelLabel(active, active.model) : "未选模型"}>
                   {active.model ? modelLabel(active, active.model) : "未选模型"}
@@ -553,11 +576,12 @@ export function ClaudeMomApp() {
             <section className="cm-body" key={tab}>
               {draft ? (
                 <UpstreamEditor
-                  active={draft.id !== "" && draft.id === book.activeId}
+                  active={draft.id !== "" && checkedIds.includes(draft.id)}
                   busy={busy}
                   dirty={dirty}
                   draft={draft}
-                  onActivate={() => void bookCall("activate", "claude_mom_set_active", { id: draft.id }, draft.id)}
+                  multi={enabled.length > 1}
+                  onActivate={() => void bookCall("toggle", "claude_mom_toggle_active", { id: draft.id }, draft.id)}
                   onChange={setDraft}
                   onDelete={() => void bookCall("delete", "claude_mom_delete_profile", { id: draft.id })}
                   onDiscard={() => {
@@ -695,9 +719,10 @@ function PageHead({ title, hint, badge, children }: { title: string; hint: strin
   );
 }
 
-function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActivate, onDelete, onDiscard, onFetchModels }: {
+function UpstreamEditor({ draft, active, multi, dirty, busy, onChange, onSave, onActivate, onDelete, onDiscard, onFetchModels }: {
   draft: UpstreamProfile;
   active: boolean;
+  multi: boolean;
   dirty: boolean;
   busy: string | null;
   onChange: (next: UpstreamProfile) => void;
@@ -731,7 +756,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
           value={draft.name}
         />
         {active ? (
-          <span className="cm-tag" data-tone="ok"><Check />使用中</span>
+          <span className="cm-tag" data-tone="ok"><Check />已启用</span>
         ) : draft.id ? (
           <span className="cm-tag">未启用</span>
         ) : (
@@ -825,6 +850,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
         {draft.models.length > 1 ? (
           <span className="cm-toggle-desc">在 Claude 桌面版模型选择器里还能切换另外 {draft.models.length - 1} 个模型。</span>
         ) : null}
+        {multi ? <span className="cm-toggle-desc">多组同时启用时，模型选择器会列出所有启用上游的模型，请求按所选模型自动分发到对应上游。</span> : null}
       </section>
 
       <details className="cm-more">
@@ -886,15 +912,17 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
         </div>
       </details>
 
-      {dirty || (draft.id && !active) ? (
+      {dirty || draft.id ? (
         <div className="cm-editor-foot">
           <span className="cm-spacer" />
           {dirty ? <button className="cm-btn cm-btn-quiet" disabled={busy !== null} onClick={onDiscard} type="button">放弃修改</button> : null}
-          {!dirty && draft.id && !active ? (
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={onActivate} type="button">设为当前上游</button>
+          {!dirty && draft.id ? (
+            <button className={active ? "cm-btn" : "cm-btn cm-btn-primary"} disabled={busy !== null} onClick={onActivate} type="button">
+              {active ? "停用这组上游" : "启用这组上游"}
+            </button>
           ) : null}
           {dirty ? <button className="cm-btn" disabled={busy !== null} onClick={() => onSave(false)} type="button">仅保存</button> : null}
-          {dirty ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => onSave(true)} type="button">保存并使用</button> : null}
+          {dirty ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => onSave(true)} type="button">保存并启用</button> : null}
         </div>
       ) : null}
     </div>

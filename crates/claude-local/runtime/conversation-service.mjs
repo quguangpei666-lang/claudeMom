@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { StringDecoder } from "node:string_decoder";
-import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig } from "./runtime.mjs";
+import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayRoute, gatewayTarget, opencodeSessionHeaders, runtimeConfig } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
 import {
   decode, get, asStr, asMsg, asInt, ld, vi,
@@ -73,8 +73,10 @@ function anthropicTurn(messages, model, tools, signal, onText, request = default
   return new Promise((resolve, reject) => {
     let settled = false;
     const settle = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+    const resolvedModel = gatewayModel(runtime, model);
+    const route = gatewayRoute(runtime, resolvedModel);
     let payload = withProjectContext({
-      model: gatewayModel(runtime, model),
+      model: resolvedModel,
       max_tokens: tools?.length ? 8192 : 4096,
       stream: true,
       messages,
@@ -82,7 +84,7 @@ function anthropicTurn(messages, model, tools, signal, onText, request = default
     if (tools?.length) {
       payload = appendSystemPrompt({ ...payload, tools }, ARTIFACT_SYSTEM);
     }
-    const u = gatewayTarget(runtime, "/v1/messages");
+    const u = gatewayTarget(route, "/v1/messages");
     let text = "";
     let stopReason = null;
     let wrote = false;
@@ -157,8 +159,8 @@ function anthropicTurn(messages, model, tools, signal, onText, request = default
         method: "POST", timeout: 300000,
         headers: {
           "content-type": "application/json",
-          "x-api-key": runtime.key,
-          authorization: `Bearer ${runtime.key}`,
+          "x-api-key": route.key,
+          authorization: `Bearer ${route.key}`,
           "anthropic-version": "2023-06-01",
           accept: "text/event-stream",
           ...opencodeSessionHeaders(u, () => sessionId),
@@ -205,6 +207,7 @@ function anthropicTurn(messages, model, tools, signal, onText, request = default
         });
         res.on("error", fail);
       },
+      route,
     );
     req.on("timeout", () => req.destroy(new Error("上游超时：5 分钟没有响应")));
     req.on("error", fail);

@@ -34,7 +34,7 @@ Claude 桌面版一直有两种用法：
 ## macOS / Windows 完整模式功能
 
 - **登录模式体验**：Chat / Code / Cowork 三个页签都能用，是原版客户端，不是网页套壳
-- **多组上游**：每组一个 Base URL + Key，支持 Anthropic Messages 和 OpenAI Responses，随时切换，可拉取模型列表
+- **多组上游**：每组一个 Base URL + Key，支持 Anthropic Messages 和 OpenAI Responses，可拉取模型列表；可同时勾选多组，把它们的模型合并到 Claude 选择器里，按所选模型自动分发到对应上游（模型 ID 重复时由先勾选的那组承接）
 - **一键导入**：cc-switch 的 Claude / Claude Desktop 供应商和使用 API Key 的 Codex Responses 供应商；也可以把 Magpie 的本机网关当上游
 - **界面汉化**：完整中文界面
 - **语音输入**：本地离线听写（SenseVoice），音频不出本机
